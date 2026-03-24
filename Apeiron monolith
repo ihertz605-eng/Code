@@ -1,0 +1,718 @@
+import os
+import sys
+import time
+import math
+import gc
+import hashlib
+import contextlib
+import multiprocessing as mp
+import queue
+import signal
+import platform
+import threading
+from pathlib import Path
+
+# ==========================================
+# 1. ABSOLUTE KERNEL LOCKDOWN
+# ==========================================
+_ENV_VARS = {
+    "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+    "RDK_BUILD_THREADSAFE_SSS": "1", "RDK_FORCE_NATIVE_MMFF": "1", 
+    "PYTHONMALLOC": "malloc", "PYTHONFAULTHANDLER": "1", "RDK_IGNORE_STEREO_ERRORS": "1",
+    "PYTHONHASHSEED": "42", "MALLOC_TRIM_THRESHOLD_": "-1", "MALLOC_MMAP_MAX_": "0",
+    "MALLOC_MMAP_THRESHOLD_": "0", "MALLOC_ARENA_MAX": "1", "MALLOC_CHECK_": "0",
+    "MALLOC_PERTURB_": "0", "OMP_CANCELLATION": "true"
+}
+for k, v in _ENV_VARS.items():
+    with contextlib.suppress(Exception): os.environ[k] = v
+
+with contextlib.suppress(Exception):
+    import faulthandler
+    faulthandler.enable(all_threads=True)
+
+with contextlib.suppress(Exception): sys.setswitchinterval(2147483647)
+with contextlib.suppress(Exception): sys.setrecursionlimit(2147483647)
+with contextlib.suppress(Exception): sys.set_int_max_str_digits(0)
+
+def _dev_null_hook(*args, **kwargs): pass
+with contextlib.suppress(Exception):
+    sys.excepthook = _dev_null_hook
+    sys.unraisablehook = _dev_null_hook
+    threading.excepthook = _dev_null_hook
+
+with contextlib.suppress(Exception): mp.set_start_method('spawn', force=True)
+
+from rdkit import Chem
+from rdkit import RDLogger
+from rdkit.Chem import AllChem, rdMolAlign, rdMolTransforms, rdMolDescriptors
+from rdkit import rdBase
+
+with contextlib.suppress(Exception): Chem.SetDefaultPickleProperties(Chem.PropertyPickleOptions.AllProps)
+with contextlib.suppress(Exception): 
+    RDLogger.DisableLog('rdApp.*')
+    rdBase.BlockLogs()
+
+OUTPUT_FILE = Path("V_APEIRON_ABSOLUTE_HTVS_Results.csv")
+LOG_FILE = Path("V_APEIRON_ABSOLUTE_Execution.log")
+
+try:
+    BIARYL_SMARTS = Chem.MolFromSmarts('[c,n,p,s,b,O,S,N,P]!@[c,n,p,s,b,O,S,N,P;X2,X3,X4]')
+    _HEAVY_ATOM_QUERY = Chem.rdqueries.AtomNumGreaterQueryAtom(1)
+except Exception:
+    BIARYL_SMARTS, _HEAVY_ATOM_QUERY = None, None
+
+_TM_STRINGS = ('Sc','Ti','V','Cr','Mn','Fe','Co','Ni','Cu','Zn','Y','Zr','Nb','Mo','Tc','Ru','Rh','Pd','Ag','Cd','Hf','Ta','W','Re','Os','Ir','Pt','Au','Hg')
+
+STRICTURE_LIMIT = 500.0
+SLIPPAGE_TOLERANCE = 2.0
+
+_msg_queue = None
+_teardown_event = None
+
+_PRECALC_ANGLES = {
+    0: (0.0, 120.0, -120.0),
+    1: (0.0, 90.0, 180.0, -90.0),
+    2: (0.0, 45.0, 90.0, 135.0, 180.0, -135.0, -90.0, -45.0),
+    3: tuple(0.0 if abs(a) < 1e-6 else a for a in [((i * 20.0 + 180.0) % 360.0) - 180.0 for i in range(18)]),
+    4: tuple(0.0 if abs(a) < 1e-6 else a for a in [((i * 10.0 + 180.0) % 360.0) - 180.0 for i in range(36)]),
+    5: tuple(0.0 if abs(a) < 1e-6 else a for a in [((i * 5.0 + 180.0) % 360.0) - 180.0 for i in range(72)])
+}
+
+with contextlib.suppress(Exception):
+    _SMILES_PARSER_PARAMS = Chem.SmilesParserParams()
+    _SMILES_PARSER_PARAMS.sanitize = False
+
+_PARAMS_V3 = AllChem.ETKDGv3()
+_PARAMS_V3.useRandomCoords, _PARAMS_V3.enforceChirality, _PARAMS_V3.useExpTorsionAnglePrefs, _PARAMS_V3.useBasicKnowledge, _PARAMS_V3.clearConfs = True, True, True, True, True
+
+_PARAMS_V2 = AllChem.ETKDGv2()
+_PARAMS_V2.useRandomCoords, _PARAMS_V2.enforceChirality, _PARAMS_V2.clearConfs = True, True, True
+
+_PARAMS_FAST = AllChem.ETKDGv1() 
+_PARAMS_FAST.useRandomCoords, _PARAMS_FAST.enforceChirality, _PARAMS_FAST.clearConfs = False, False, True
+
+_PARAMS_RAW = AllChem.EmbedParameters()
+_PARAMS_RAW.clearConfs = True
+
+_STR_CLEAN_TBL = str.maketrans('"\n\r|,', '____ ')
+
+# ==========================================
+# 2. C++ / OS SYSTEMIC MEMORY PURIFICATION 
+# ==========================================
+def force_c_memory_sweep():
+    if platform.system() == 'Linux':
+        with contextlib.suppress(Exception):
+            import ctypes
+            ctypes.CDLL('libc.so.6').malloc_trim(0)
+    elif platform.system() == 'Windows':
+        with contextlib.suppress(Exception):
+            import ctypes
+            ctypes.windll.psapi.EmptyWorkingSet(ctypes.windll.kernel32.GetCurrentProcess())
+    
+    for i in range(3):
+        with contextlib.suppress(Exception): gc.collect(generation=i)
+
+# ==========================================
+# 3. HIGH-THROUGHPUT IPC SYNTHESIS
+# ==========================================
+def _raw_fsync(fd):
+    with contextlib.suppress(Exception):
+        if os.name == 'nt':
+            import msvcrt
+            os.fsync(msvcrt.get_osfhandle(fd))
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fsync(fd)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+def _async_writer(fd_csv, fd_log, write_queue, teardown_event):
+    while not teardown_event.is_set() or not write_queue.empty():
+        try:
+            payloads = write_queue.get(block=True, timeout=0.01)
+            if payloads[0]: 
+                os.write(fd_csv, payloads[0])
+                _raw_fsync(fd_csv)
+            if payloads[1]:
+                os.write(fd_log, payloads[1])
+                _raw_fsync(fd_log)
+            write_queue.task_done()
+        except queue.Empty: continue
+        except Exception: break
+
+def central_listener(q, teardown_event, csv_path, log_path, parent_pid):
+    with contextlib.suppress(Exception): Path(csv_path).parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(Exception): Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+    
+    try:
+        fd_csv = os.open(csv_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o666)
+        fd_log = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o666)
+        if os.lseek(fd_csv, 0, os.SEEK_END) == 0:
+            os.write(fd_csv, b"ID,Ea_kcal_mol,Status,Verdict\n")
+            _raw_fsync(fd_csv)
+    except Exception: return
+
+    write_queue = queue.Queue(maxsize=10000)
+    io_thread = threading.Thread(target=_async_writer, args=(fd_csv, fd_log, write_queue, teardown_event), daemon=True)
+    io_thread.start()
+
+    batch_csv_cache, batch_log_cache = bytearray(), bytearray()
+    last_flush_time, csv_bytes_len = time.monotonic(), 0
+
+    while not teardown_event.is_set():
+        with contextlib.suppress(Exception):
+            if platform.system() != 'Windows' and os.getppid() != parent_pid: break 
+
+        try:
+            msg = q.get(block=True, timeout=0.005)
+            if msg == b'KILL': break
+            
+            m_type = msg[:1]
+            if m_type == b'0':
+                batch_log_cache.extend(msg[1:])
+            elif m_type in (b'1', b'2'):
+                batch_csv_cache.extend(msg[1:])
+                csv_bytes_len += len(msg) - 1
+                
+            if csv_bytes_len > 16777216 or (time.monotonic() - last_flush_time > 0.05): 
+                try: 
+                    write_queue.put_nowait((batch_csv_cache.copy(), batch_log_cache.copy()))
+                    batch_csv_cache.clear()
+                    batch_log_cache.clear()
+                    csv_bytes_len = 0
+                    last_flush_time = time.monotonic()
+                except queue.Full: pass
+
+        except queue.Empty:
+            if batch_csv_cache or batch_log_cache:
+                try: 
+                    write_queue.put_nowait((batch_csv_cache.copy(), batch_log_cache.copy()))
+                    batch_csv_cache.clear()
+                    batch_log_cache.clear()
+                    csv_bytes_len = 0
+                except queue.Full: pass
+            last_flush_time = time.monotonic()
+        except BaseException: break
+    
+    with contextlib.suppress(Exception):
+        if batch_csv_cache or batch_log_cache:
+            try: write_queue.put((batch_csv_cache.copy(), batch_log_cache.copy()), block=True, timeout=1.0)
+            except Exception: pass
+        write_queue.join()
+        io_thread.join(timeout=5.0)
+        os.close(fd_csv)
+        os.close(fd_log)
+    with contextlib.suppress(Exception): os._exit(0)
+
+def init_worker(q, event):
+    global _msg_queue, _teardown_event, _worker_batch_cache, _compounds_processed
+    _msg_queue, _teardown_event = q, event
+    _worker_batch_cache = bytearray()
+    _compounds_processed = 0
+    
+    with contextlib.suppress(Exception):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.dup2(devnull, sys.stderr.fileno())
+
+    if platform.system() == 'Linux':
+        with contextlib.suppress(Exception): 
+            import ctypes
+            ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL) 
+        with contextlib.suppress(Exception):
+            import resource
+            resource.setrlimit(resource.RLIMIT_AS, (32768 * 1024**3, 32768 * 1024**3)) 
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1048576, 1048576))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        with contextlib.suppress(Exception): os.setsid()
+
+    with contextlib.suppress(Exception):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if platform.system() == 'Linux':
+            signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+            signal.signal(signal.SIGALRM, signal.SIG_IGN)
+            signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    
+    with contextlib.suppress(Exception): 
+        gc.disable()
+        gc.freeze() 
+
+def safe_log(level, msg):
+    if _msg_queue and not _teardown_event.is_set():
+        with contextlib.suppress(Exception):
+            payload = b'0' + b'"%b" | %b: %b\n' % (time.strftime('%Y-%m-%d %H:%M:%S').encode(), level.encode(), str(msg).translate(_STR_CLEAN_TBL).encode('utf-8'))
+            _msg_queue.put_nowait(payload)
+
+# ==========================================
+# 4. THE GEOMETRY & PHYSICS ENGINE
+# ==========================================
+def get_dihedral_indices(mol, match):
+    try:
+        bond = mol.GetBondBetweenAtoms(match[0], match[1])
+        if bond.IsInRing():
+            if not hasattr(mol.GetRingInfo(), 'IsInitialized') or not mol.GetRingInfo().IsInitialized(): Chem.GetSSSR(mol)
+            if mol.GetRingInfo().MinRingSize(bond.GetIdx()) < 8: return None
+
+        # APEIRON FIX: O(N) max() extraction bypassing O(N log N) sorting logic
+        n1 = max([n for n in mol.GetAtomWithIdx(match[0]).GetNeighbors() if n.GetIdx() != match[1]], key=lambda x: (x.GetAtomicNum(), x.GetMass(), x.GetDegree(), x.GetIdx()), default=None)
+        n2 = max([n for n in mol.GetAtomWithIdx(match[1]).GetNeighbors() if n.GetIdx() != match[0]], key=lambda x: (x.GetAtomicNum(), x.GetMass(), x.GetDegree(), x.GetIdx()), default=None)
+                        
+        if not n1 or not n2: return None 
+        return (n1.GetIdx(), match[0], match[1], n2.GetIdx())
+    except Exception: return None
+
+def absolute_360_pes_scan(mol, best_conf_id, dihedral_atoms, is_mmff, max_iters, complexity_level, mp_props=None):
+    max_energy, min_energy_scan, peak_angle = -math.inf, math.inf, 0.0
+    target_angles = _PRECALC_ANGLES.get(complexity_level, _PRECALC_ANGLES[5])
+    local_stricture, local_slippage = STRICTURE_LIMIT, SLIPPAGE_TOLERANCE
+    
+    # APEIRON FIX: Localizing functions for C-array lookups instead of hash dicts
+    l_abs, l_min = abs, min
+
+    try:
+        if is_mmff:
+            if mp_props is None: return math.inf, math.inf, 0.0
+            test_ff = AllChem.MMFFGetMoleculeForceField(mol, mp_props, confId=best_conf_id)
+        else:
+            test_ff = AllChem.UFFGetMoleculeForceField(mol, confId=best_conf_id)
+        if test_ff is None: return math.inf, math.inf, 0.0
+        
+        if is_mmff: test_ff.MMFFAddTorsionConstraint(dihedral_atoms[0], dihedral_atoms[1], dihedral_atoms[2], dihedral_atoms[3], relative=False, minAngleDeg=0.0, maxAngleDeg=0.0, forceConstant=1.0)
+        else: test_ff.UFFAddTorsionConstraint(dihedral_atoms[0], dihedral_atoms[1], dihedral_atoms[2], dihedral_atoms[3], relative=False, minAngleDeg=0.0, maxAngleDeg=0.0, forceConstant=1.0)
+        del test_ff
+    except Exception: return math.inf, math.inf, 0.0
+
+    try:
+        conf = mol.GetConformer(best_conf_id)
+        num_atoms = mol.GetNumAtoms()
+        orig_coords = [conf.GetAtomPosition(i) for i in range(num_atoms)]
+    except Exception:
+        return math.inf, math.inf, 0.0
+
+    if is_mmff:
+        for target_angle in target_angles: 
+            try:
+                for i in range(num_atoms): conf.SetAtomPosition(i, orig_coords[i])
+            except Exception: continue
+            
+            try:
+                ff = AllChem.MMFFGetMoleculeForceField(mol, mp_props, confId=best_conf_id)
+                if ff: ff.MMFFAddTorsionConstraint(dihedral_atoms[0], dihedral_atoms[1], dihedral_atoms[2], dihedral_atoms[3], relative=False, minAngleDeg=target_angle, maxAngleDeg=target_angle, forceConstant=1000.0)
+                else: continue
+                
+                if ff.Minimize(maxIts=int(max_iters), forceTol=1e-4) == 1: ff.Minimize(maxIts=int(max_iters), forceTol=1e-3)
+                
+                current_energy = ff.CalcEnergy()
+                if current_energy != current_energy or current_energy >= 1e13: 
+                    del ff
+                    continue
+                del ff
+
+                try:
+                    actual_angle = rdMolTransforms.GetDihedralDeg(conf, *dihedral_atoms)
+                    angle_delta = l_abs((actual_angle - target_angle + 180.0) % 360.0 - 180.0)
+                    if angle_delta > local_slippage and l_abs(angle_delta - 360.0) > 0.001: current_energy = local_stricture
+                except Exception: current_energy = local_stricture
+
+                if current_energy < min_energy_scan: min_energy_scan = current_energy
+                if current_energy > max_energy: max_energy, peak_angle = current_energy, target_angle
+                if current_energy - min_energy_scan >= local_stricture: break 
+                    
+            except Exception: 
+                if 'ff' in locals() and ff is not None: del ff
+                continue
+    else:
+        for target_angle in target_angles: 
+            try:
+                for i in range(num_atoms): conf.SetAtomPosition(i, orig_coords[i])
+            except Exception: continue
+            
+            try:
+                ff = AllChem.UFFGetMoleculeForceField(mol, confId=best_conf_id)
+                if ff: ff.UFFAddTorsionConstraint(dihedral_atoms[0], dihedral_atoms[1], dihedral_atoms[2], dihedral_atoms[3], relative=False, minAngleDeg=target_angle, maxAngleDeg=target_angle, forceConstant=1000.0)
+                else: continue
+                
+                if ff.Minimize(maxIts=int(max_iters), forceTol=1e-4) == 1: ff.Minimize(maxIts=int(max_iters), forceTol=1e-3)
+                
+                current_energy = ff.CalcEnergy()
+                if current_energy != current_energy or current_energy >= 1e13: 
+                    del ff
+                    continue
+                del ff
+
+                try:
+                    actual_angle = rdMolTransforms.GetDihedralDeg(conf, *dihedral_atoms)
+                    angle_delta = l_abs((actual_angle - target_angle + 180.0) % 360.0 - 180.0)
+                    if angle_delta > local_slippage and l_abs(angle_delta - 360.0) > 0.001: current_energy = local_stricture
+                except Exception: current_energy = local_stricture
+
+                if current_energy < min_energy_scan: min_energy_scan = current_energy
+                if current_energy > max_energy: max_energy, peak_angle = current_energy, target_angle
+                if current_energy - min_energy_scan >= local_stricture: break 
+                    
+            except Exception: 
+                if 'ff' in locals() and ff is not None: del ff
+                continue
+
+    with contextlib.suppress(Exception):
+        for i in range(num_atoms): conf.SetAtomPosition(i, orig_coords[i])
+            
+    if min_energy_scan >= 1e13 or min_energy_scan != min_energy_scan: min_energy_scan = local_stricture
+    return l_min(max_energy, local_stricture), min_energy_scan, peak_angle
+
+def worker_watchdog(pid):
+    with contextlib.suppress(Exception):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if platform.system() == 'Windows':
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(1, False, pid)
+            ctypes.windll.kernel32.TerminateProcess(handle, -1)
+            ctypes.windll.kernel32.CloseHandle(handle)
+        else:
+            os.kill(pid, signal.SIGKILL)
+
+def chunked_conformer_annealing(mol, n_confs, params, global_ff_type, global_mp_props, max_iters):
+    best_cid = -1
+    global_min_energy = math.inf
+    chunk_size = 10
+    
+    for i in range(0, n_confs, chunk_size):
+        current_chunk = min(chunk_size, n_confs - i)
+        try:
+            cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=current_chunk, params=params, numThreads=1))
+        except Exception: continue
+        
+        if not cids: continue
+
+        for cid in cids:
+            try:
+                ff = AllChem.MMFFGetMoleculeForceField(mol, global_mp_props, confId=cid) if global_ff_type == "MMFF94s" and global_mp_props else AllChem.UFFGetMoleculeForceField(mol, confId=cid)
+                if ff is None: continue
+                
+                if ff.Minimize(maxIts=max_iters) in [0, 1]:
+                    if ff.Minimize(maxIts=50, forceTol=1e-4) == 1: ff.Minimize(maxIts=50, forceTol=1e-3)
+                    energy = ff.CalcEnergy()
+                    if energy == energy and energy < global_min_energy: 
+                        global_min_energy = energy
+                        best_cid = cid
+                del ff
+            except Exception: pass
+            
+        if best_cid != -1:
+            with contextlib.suppress(Exception):
+                confs_to_remove = [c.GetId() for c in mol.GetConformers() if c.GetId() != best_cid]
+                for c_rem in confs_to_remove: mol.RemoveConformer(c_rem)
+                
+    return [best_cid] if best_cid != -1 else [], global_min_energy
+
+def calculate_barrier_worker(payload):
+    global _compounds_processed
+    molecule_id, raw_smiles = payload
+    _compounds_processed += 1
+
+    if platform.system() == 'Linux':
+        with contextlib.suppress(Exception): signal.setitimer(signal.ITIMER_REAL, 3600.0) 
+    
+    watchdog = None
+    if len(raw_smiles) > 75:
+        with contextlib.suppress(Exception):
+            watchdog = threading.Timer(3600.0, worker_watchdog, args=[os.getpid()])
+            watchdog.daemon = True
+            watchdog.start()
+
+    try:
+        if BIARYL_SMARTS is None: return str(molecule_id), None, "Failed: SMARTS compiler crash."
+        if not isinstance(raw_smiles, str): return str(molecule_id), None, "Failed: Invalid SMILES type."
+
+        parts = raw_smiles.split()
+        if not parts: return str(molecule_id), None, "Failed: Empty SMILES."
+        clean_smiles = parts[0].split(',')[0].strip()
+        if not clean_smiles: return str(molecule_id), None, "Failed: Empty SMILES."
+        
+        # APEIRON FIX: SMILES-level String Splitting to avert RDKit Object graph bomb on salts
+        smiles_frags = clean_smiles.split('.')
+        if len(smiles_frags) > 1:
+            kept_frags = [max(smiles_frags, key=len)]
+            for frag in smiles_frags:
+                if frag != kept_frags[0] and any(tm in frag for tm in _TM_STRINGS):
+                    kept_frags.append(frag)
+            clean_smiles = '.'.join(kept_frags)
+
+        raw_mol = Chem.MolFromSmiles(clean_smiles, _SMILES_PARSER_PARAMS) if _SMILES_PARSER_PARAMS else Chem.MolFromSmiles(clean_smiles, sanitize=False)
+        if raw_mol is None: return str(molecule_id), None, "Failed: Invalid SMILES."
+        
+        initial_matches = raw_mol.GetSubstructMatches(BIARYL_SMARTS, maxMatches=20) 
+        if not initial_matches: return str(molecule_id), None, "Failed: No valid external axis (Fast Reject)."
+
+        try: 
+            raw_mol.UpdatePropertyCache(strict=False)
+            Chem.SanitizeMol(raw_mol, sanitizeOps=Chem.SANITIZE_ALL ^ Chem.SANITIZE_KEKULIZE)
+            Chem.Kekulize(raw_mol, clearAromaticFlags=True)
+        except Exception: return str(molecule_id), None, "Failed: Aromaticity fracture."
+
+        mol = raw_mol
+        heavy_atoms = mol.GetNumHeavyAtoms()
+        if heavy_atoms < 4: return str(molecule_id), None, "Failed: Molecule mathematically devoid of steric bulk."
+        
+        try: rotatable_bonds = heavy_atoms // 4 if heavy_atoms > 5000 else rdMolDescriptors.CalcNumRotatableBonds(mol)
+        except Exception: rotatable_bonds = 1 
+            
+        try: macrocycles = 0 if heavy_atoms > 500 else sum(1 for _ in mol.GetRingInfo().AtomRings())
+        except Exception: macrocycles = 0
+
+        if rotatable_bonds == 0 and macrocycles == 0 and heavy_atoms < 100: return str(molecule_id), 0.0, "Success (Rigid Fast-Fail) | Bottleneck TS Peak: 0.0°"
+
+        with contextlib.suppress(Exception): 
+            if len(Chem.FindMolChiralCenters(mol, includeUnassigned=True)) > 2: Chem.AssignStereochemistry(mol, cleanIt=False, force=False, flagPossibleStereoCenters=False)
+            else: Chem.AssignStereochemistry(mol, cleanIt=True, force=True, flagPossibleStereoCenters=True)
+        
+        try: mol = Chem.AddHs(mol, addCoords=True) 
+        except Exception: return str(molecule_id), None, "Failed: Valency bounds exception."
+        
+        unique_axes = set()
+        actual_matches = []
+        for match in initial_matches:
+            try:
+                if mol.GetBondBetweenAtoms(match[0], match[1]) is not None: 
+                    sig = (match[0], match[1]) if match[0] < match[1] else (match[1], match[0])
+                    if sig not in unique_axes:
+                        unique_axes.add(sig)
+                        actual_matches.append(match)
+            except Exception: pass
+            
+        if not actual_matches: return str(molecule_id), None, "Failed: Axis fractured during geometric isolation."
+
+        complexity_score = heavy_atoms + (rotatable_bonds * 2.5) + (macrocycles * 20)
+        
+        if complexity_score < 15: complexity_level, n_confs, max_iters = 0, 1, 5
+        elif complexity_score < 30: complexity_level, n_confs, max_iters = 1, 1, 10
+        elif complexity_score < 80: complexity_level, n_confs, max_iters = 2, 2, 20
+        elif complexity_score < 500: complexity_level, n_confs, max_iters = 3, min(20, max(3, int(heavy_atoms * 0.15))), min(500, max(50, int(heavy_atoms ** 1.05)))
+        elif complexity_score < 15000: complexity_level, n_confs, max_iters = 4, min(40, max(5, int(heavy_atoms * 0.25))), min(2000, max(200, int(heavy_atoms ** 1.15)))
+        else: complexity_level, n_confs, max_iters = 5, 200, 20000
+        
+        is_mmff, global_mp_props = False, None
+        if AllChem.MMFFHasAllMoleculeParams(mol):
+            try:
+                global_mp_props = AllChem.MMFFGetMoleculeProperties(mol, mmffVariant='MMFF94s')
+                is_mmff = global_mp_props is not None
+            except Exception: pass
+        
+        global_ff_type = "MMFF94s" if is_mmff else "UFF"
+        
+        try:
+            if complexity_level <= 2: params = _PARAMS_FAST
+            elif complexity_level >= 4: params = _PARAMS_V3
+            else: params = _PARAMS_V2
+        except Exception:
+            params = AllChem.ETKDGv3() if complexity_level >= 3 else AllChem.ETKDGv2()
+            params.useRandomCoords, params.enforceChirality = True, True
+
+        params.maxIterations = max_iters
+        params.randomSeed = int(hashlib.blake2s(clean_smiles.encode('utf-8')).hexdigest()[:8], 16) % (2**31 - 1)
+        
+        global_min_energy, best_conf_id = math.inf, -1
+        valid_cids = []
+
+        try:
+            if complexity_level >= 3:
+                valid_cids, global_min_energy = chunked_conformer_annealing(mol, n_confs, params, global_ff_type, global_mp_props, max_iters)
+                best_conf_id = valid_cids[0] if valid_cids else -1
+            else:
+                cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=n_confs, params=params, numThreads=1))
+                if not cids and complexity_level < 4: cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=n_confs, params=_PARAMS_V3, numThreads=1))
+                if not cids:
+                    params.useRandomCoords = False 
+                    cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=n_confs, params=params, numThreads=1))
+                if not cids:
+                    with contextlib.suppress(Exception): Chem.RemoveStereochemistry(mol)
+                    cids = list(AllChem.EmbedMultipleConfs(mol, numConfs=n_confs, params=_PARAMS_V2, numThreads=1))
+                
+                if not cids or mol.GetNumConformers() == 0: return str(molecule_id), None, "Failed: Zero conformers generated."
+                
+                heavy_atom_ids = [a.GetIdx() for a in mol.GetAtomsMatchingQuery(_HEAVY_ATOM_QUERY)] if _HEAVY_ATOM_QUERY else []
+                
+                if heavy_atom_ids and len(cids) > 1 and heavy_atoms < 800:
+                    with contextlib.suppress(Exception): rdMolAlign.AlignMolConformers(mol, maxIters=15, atomIds=heavy_atom_ids)
+                
+                valid_cids = [cids[0]]
+                if len(cids) > 1 and heavy_atoms < 800:
+                    for cid in cids[1:]:
+                        is_unique = True
+                        for u_cid in valid_cids:
+                            try:
+                                if rdMolAlign.GetBestRMS(mol, mol, cid, u_cid) <= 0.5:
+                                    is_unique = False
+                                    break
+                            except Exception: pass
+                        if is_unique: valid_cids.append(cid)
+                elif len(cids) > 1: valid_cids = cids 
+                
+                if is_mmff:
+                    for cid in valid_cids:
+                        try:
+                            ff = AllChem.MMFFGetMoleculeForceField(mol, global_mp_props, confId=cid)
+                            if ff is None: continue
+                            if ff.Minimize(maxIts=max_iters) in [0, 1]:
+                                if ff.Minimize(maxIts=50, forceTol=1e-4) == 1: ff.Minimize(maxIts=50, forceTol=1e-3)
+                                energy = ff.CalcEnergy()
+                                if energy == energy and energy < global_min_energy: global_min_energy, best_conf_id = energy, cid
+                            del ff
+                        except Exception: 
+                            if 'ff' in locals() and ff is not None: del ff
+                            continue
+                else:
+                    for cid in valid_cids:
+                        try:
+                            ff = AllChem.UFFGetMoleculeForceField(mol, confId=cid)
+                            if ff is None: continue
+                            if ff.Minimize(maxIts=max_iters) in [0, 1]:
+                                if ff.Minimize(maxIts=50, forceTol=1e-4) == 1: ff.Minimize(maxIts=50, forceTol=1e-3)
+                                energy = ff.CalcEnergy()
+                                if energy == energy and energy < global_min_energy: global_min_energy, best_conf_id = energy, cid
+                            del ff
+                        except Exception: 
+                            if 'ff' in locals() and ff is not None: del ff
+                            continue
+        except Exception: return str(molecule_id), None, "Failed: 3D Embedding imploded."
+                
+        if best_conf_id == -1 or global_min_energy >= 1e13 or global_min_energy != global_min_energy: return str(molecule_id), None, "Failed: Ground state non-convergence or extreme clash."
+
+        highest_global_barrier, bottleneck_angle, axes_evaluated = -math.inf, 0.0, 0
+        
+        for match in actual_matches:
+            dihedral_atoms = get_dihedral_indices(mol, match)
+            if not dihedral_atoms: continue 
+
+            try:
+                conf = mol.GetConformer(best_conf_id)
+                a1 = rdMolTransforms.GetAngleRad(conf, dihedral_atoms[0], dihedral_atoms[1], dihedral_atoms[2])
+                a2 = rdMolTransforms.GetAngleRad(conf, dihedral_atoms[1], dihedral_atoms[2], dihedral_atoms[3])
+                if a1 < 0.0436 or a1 > 3.098 or a2 < 0.0436 or a2 > 3.098: continue
+            except Exception: continue
+
+            axes_evaluated += 1
+            axis_max_energy, axis_min, axis_peak_angle = absolute_360_pes_scan(mol, best_conf_id, dihedral_atoms, is_mmff, max_iters, complexity_level, global_mp_props)
+             
+            true_baseline = min(axis_min, global_min_energy) 
+            if true_baseline >= STRICTURE_LIMIT: continue
+            
+            axis_barrier = axis_max_energy - true_baseline if axis_max_energy < STRICTURE_LIMIT else STRICTURE_LIMIT
+            if axis_barrier <= 0.1: continue
+
+            if axis_barrier > highest_global_barrier: highest_global_barrier, bottleneck_angle = axis_barrier, axis_peak_angle
+
+        if axes_evaluated == 0: return str(molecule_id), None, "Failed: All detected axes locked or collinear."
+        if highest_global_barrier >= 1e300 or highest_global_barrier != highest_global_barrier: return str(molecule_id), None, "Failed: Mathematical collapse on axes."
+
+        engine_spec = f"{global_ff_type}|{'Ultra' if complexity_level<=2 else 'Eschaton' if complexity_level==5 else 'Std'}"
+        if highest_global_barrier >= STRICTURE_LIMIT: return str(molecule_id), float(STRICTURE_LIMIT), f"Success ({engine_spec}) | EXTREME STERIC LOCK > {STRICTURE_LIMIT} kcal/mol"
+             
+        return str(molecule_id), float(highest_global_barrier), f"Success ({engine_spec}) | Bottleneck TS Peak: {bottleneck_angle:.1f}°"
+
+    except MemoryError: return str(molecule_id), None, "Failed: Out of Memory."
+    except Exception as e: return str(molecule_id), None, f"Failed: Exception - {repr(e)[:80]}"
+    finally:
+        if platform.system() == 'Linux':
+            with contextlib.suppress(Exception): signal.setitimer(signal.ITIMER_REAL, 0)
+        if watchdog is not None:
+            with contextlib.suppress(Exception): watchdog.cancel()
+        
+        with contextlib.suppress(Exception):
+            if _compounds_processed % 1000 == 0:
+                gc.collect()
+                force_c_memory_sweep()
+                    
+        with contextlib.suppress(Exception):
+            if 'mol' in locals(): del mol
+            if 'raw_mol' in locals(): del raw_mol
+
+def process_and_log(result_tuple):
+    global _worker_batch_cache
+    if not result_tuple: return
+    try:
+        m_id, ea, status = result_tuple
+        safe_id_bytes = str(m_id).translate(_STR_CLEAN_TBL).encode('utf-8')
+        status_bytes = str(status).encode('utf-8')
+        
+        if ea is not None:
+            verdict_bytes = b"STABLE ATROPISOMER (DFT Priority)" if (ea >= STRICTURE_LIMIT - 1.0 or ea > 25.0) else b"MARGINAL (Human Review)" if ea > 18.0 else b"FLOPPY (Discard)"
+            if _msg_queue: _worker_batch_cache.extend(b'"%b",%.2f,"%b","%b"\n' % (safe_id_bytes, ea, status_bytes, verdict_bytes))
+        else:
+            if _msg_queue: _worker_batch_cache.extend(b'"%b",,"%b","FAILED"\n' % (safe_id_bytes, status_bytes))
+                
+        if len(_worker_batch_cache) >= 1048576: 
+            if _msg_queue:
+                try: 
+                    _msg_queue.put_nowait(b'1' + _worker_batch_cache)
+                    _worker_batch_cache.clear()
+                except queue.Full: pass 
+    except Exception: pass
+
+# ==========================================
+# 5. THE MULTIPROCESSING MANAGER
+# ==========================================
+def stream_molecules(filepath):
+    try:
+        with open(filepath, 'r', encoding='utf-8-sig', errors='replace') as f:
+            try: next(f) 
+            except StopIteration: return
+            for line in f:
+                parts = line.strip().split(',', 1)
+                if len(parts) == 2: yield parts[0], parts[1]
+    except Exception as e:
+        safe_log("CRITICAL", f"File streaming failed: {e}")
+
+def run_htvs_pipeline(input_csv_path):
+    start_time = time.perf_counter()
+    
+    with contextlib.suppress(Exception): mp.set_start_method('spawn', force=True)
+    
+    ctx = mp.get_context('spawn')
+    msg_queue = ctx.Queue(maxsize=100000)
+    teardown_event = ctx.Event()
+    
+    try: core_count = max(1, psutil.cpu_count(logical=False))
+    except Exception: core_count = max(1, mp.cpu_count() - 1)
+    
+    writer_process = ctx.Process(target=central_listener, args=(msg_queue, teardown_event, OUTPUT_FILE, LOG_FILE, os.getpid()))
+    writer_process.daemon = True
+    writer_process.start()
+    
+    msg_queue.put(b'0' + f"{time.strftime('%Y-%m-%d %H:%M:%S')} | INFO: Initiating V_APEIRON_ABSOLUTE Monolith. Context: {ctx.get_start_method()}. Cores: {core_count}.\n".encode('utf-8'))
+    
+    try:
+        with ctx.Pool(processes=core_count, initializer=init_worker, initargs=(msg_queue, teardown_event), maxtasksperchild=1000000) as pool:
+            for result in pool.imap_unordered(calculate_barrier_worker, stream_molecules(input_csv_path), chunksize=50000):
+                process_and_log(result)
+            
+            while _worker_batch_cache:
+                try: 
+                    msg_queue.put(b'1' + _worker_batch_cache, block=True, timeout=5.0)
+                    _worker_batch_cache.clear()
+                except Exception: break
+                
+    except Exception as e:
+        msg_queue.put(b'0' + f"{time.strftime('%Y-%m-%d %H:%M:%S')} | CRITICAL: Master Thread Exception - {repr(e)}\n".encode('utf-8'))
+    finally:
+        teardown_event.set()
+        with contextlib.suppress(Exception): msg_queue.put(b'KILL', block=False)
+        writer_process.join(timeout=15)
+        if writer_process.is_alive(): writer_process.terminate()
+        with contextlib.suppress(Exception): pool.close()
+        with contextlib.suppress(Exception): pool.join()
+
+    try: final_path = str(OUTPUT_FILE.resolve(strict=True))
+    except Exception: final_path = str(OUTPUT_FILE.absolute())
+        
+    print(f"HTVS Pipeline complete in {time.perf_counter() - start_time:.2f} seconds. Results: {final_path}")
+    return final_path
+
+if __name__ == '__main__':
+    with open("input.csv", "w") as f:
+        f.write("ID,SMILES\nMol1,c1ccccc1-c2ccccc2\nMol2,FC(F)(F)c1ccccc1-c2ccccc2C(F)(F)F\n")
+    run_htvs_pipeline("input.csv")
+
+
